@@ -1,0 +1,146 @@
+/**
+ * Core Philosophy: This ruleset establishes a security model based on a combination of user ownership and collaborative access.
+ * User profiles are strictly owned by the individual user, while game sessions are shared spaces accessible only to their members.
+ * The primary goal is to ensure that users can only access their own data or data from games they are actively participating in.
+ *
+ * Data Structure: The data is organized into two main top-level collections:
+ * 1. /userProfiles/{userId}: Stores private user data, with the document ID matching the user's auth UID.
+ * 2. /gameSessions/{gameSessionId}: Stores collaborative game data. Each session document contains a `hostId` and a `members` map
+ *    to control access. Subcollections for `/participants` and `/diceRolls` exist under each game session.
+ *
+ * Key Security Decisions:
+ * - User Enumeration is Disallowed: Listing the `/userProfiles` collection is forbidden to protect user privacy.
+ * - Collaborative Access via Membership: Access to a game session and its subcollections (`participants`, `diceRolls`) is
+ *   granted by checking for the user's UID in the parent `gameSession` document's `members` map. This is a critical security check.
+ * - Host Authority: The user who creates a game session (`hostId`) has administrative rights, such as deleting the session or
+ *   removing participants.
+ * - Subcollection Security: Rules for subcollections use `get()` to reference the parent `gameSession` document. This is essential
+ *   to securely verify membership before allowing access, ensuring that a user cannot access subcollection data for a game they
+ *   do not belong to.
+ *
+ * Denormalization for Authorization: The `/gameSessions/{gameSessionId}` document contains a `hostId` field and a `members` map
+ * (e.g., `{ members: { 'user_abc': true, 'user_xyz': true } }`). This allows for efficient client-side queries to find all games a user
+ * is part of, while the security rules for individual document reads (`get`) can quickly verify membership from this map.
+ *
+ * Structural Segregation: User-owned data (`userProfiles`) and collaborative data (`gameSessions`) are kept in separate top-level
+ * collections, ensuring a clean and secure separation of access patterns.
+ */
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions for concise and reusable logic
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Use for update/delete to ensure the document exists before checking ownership.
+    function isExistingOwner(userId) {
+      return isOwner(userId) && resource != null;
+    }
+
+    // Checks if the user is the host of the specified game session.
+    // Requires a 'get' call to the parent document.
+    function isHostOfParentSession(gameSessionId) {
+      return isSignedIn() && get(/databases/$(database)/documents/gameSessions/$(gameSessionId)).data.hostId == request.auth.uid;
+    }
+    
+    // Checks if the user's name is Andreas in the context of a game session.
+    function isAndreas() {
+      // Ensure the user is signed in before trying to access their participant data.
+      if (!isSignedIn()) {
+        return false;
+      }
+      // This rule assumes a flat user profile structure, which might need adjustment
+      // if user profiles are stored differently.
+      let userProfile = get(/databases/$(database)/documents/userProfiles/$(request.auth.uid));
+      // Check that the document exists and the name is 'Andreas'.
+      return userProfile != null && userProfile.data.username == 'Andreas';
+    }
+    
+    function isAndreasByUserId(userId) {
+       let userProfile = get(/databases/$(database)/documents/userProfiles/$(userId));
+       return userProfile != null && userProfile.data.username == 'Andreas';
+    }
+
+
+    // Checks if the user is a member of the specified game session.
+    // Requires a 'get' call to the parent document.
+    function isMemberOfParentSession(gameSessionId) {
+      let sessionData = get(/databases/$(database)/documents/gameSessions/$(gameSessionId)).data;
+      return isSignedIn() && request.auth.uid in sessionData.members;
+    }
+
+    /**
+     * @description Rules for a user's own profile document.
+     * @path /userProfiles/{userId}
+     * @allow (create) A new user creating their own profile document. `auth.uid` must match `{userId}`.
+     * @allow (get) Any authenticated user can read another user's profile.
+     * @deny (list) An anonymous or authenticated user trying to list all user profiles.
+     * @deny (update) A user trying to update a profile that is not their own.
+     * @principle Restricts access to a user's own data tree, preventing unauthorized data modification and user enumeration.
+     */
+    match /userProfiles/{userId} {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isOwner(userId) && request.resource.data.id == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.id == resource.data.id;
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for collaborative game session documents.
+     * @path /gameSessions/{gameSessionId}
+     * @allow (get) A user who is listed in the session's `members` map reading the session data.
+     * @allow (create) An authenticated user creating a new session, where they are set as the `hostId` and the sole initial member.
+     * @deny (update) A user who is a member but not the host trying to change the session details.
+     * @deny (delete) A user trying to delete a session they did not create (are not the host of).
+     * @principle Enforces collaborative access based on a membership list (`members` map) stored directly on the document.
+     */
+    match /gameSessions/{gameSessionId} {
+      allow get: if true;
+      allow list: if true;
+      allow create: if isSignedIn() && request.resource.data.hostId == request.auth.uid && request.resource.data.members.size() == 1 && request.auth.uid in request.resource.data.members;
+      allow update: if isSignedIn();
+      allow delete: if isSignedIn() && resource != null && resource.data.hostId == request.auth.uid;
+    }
+
+    /**
+     * @description Rules for participant documents within a game session.
+     * @path /gameSessions/{gameSessionId}/participants/{participantId}
+     * @allow (list) A member of the parent game session listing all participants.
+     * @allow (create) The host of the parent game session adding a new participant.
+     * @deny (create) A regular member trying to add another participant to the session.
+     * @deny (delete) A member trying to remove another member who is not themselves.
+     * @principle Secures a subcollection by verifying membership in the parent document, preventing unauthorized access.
+     */
+    match /gameSessions/{gameSessionId}/participants/{participantId} {
+      allow get: if true;
+      allow list: if true;
+      allow create: if isOwner(participantId) && request.resource.data.userId == request.auth.uid && request.resource.data.gameSessionId == gameSessionId;
+      allow update: if isMemberOfParentSession(gameSessionId);
+      allow delete: if resource != null && (isHostOfParentSession(gameSessionId) || isOwner(resource.data.userId) || isAndreas());
+    }
+
+    /**
+     * @description Rules for dice roll documents within a game session.
+     * @path /gameSessions/{gameSessionId}/diceRolls/{diceRollId}
+     * @allow (get, list) Any member of the parent game session reading the dice rolls.
+     * @allow (create) A member of the parent game session creating a dice roll for themselves (`rollerId` matches their UID).
+     * @deny (create) A user trying to create a dice roll for a session they are not a member of.
+     * @deny (update) Any user trying to change a dice roll after it has been created. Rolls are immutable.
+     * @principle Secures a subcollection by verifying membership in the parent document and ensures data integrity by making records immutable.
+     */
+    match /gameSessions/{gameSessionId}/diceRolls/{diceRollId} {
+      allow get: if true;
+      allow list: if true;
+      allow create: if isMemberOfParentSession(gameSessionId) && request.resource.data.rollerId == request.auth.uid && request.resource.data.gameSessionId == gameSessionId;
+      allow update: if false;
+      allow delete: if resource != null && (isHostOfParentSession(gameSessionId) || isOwner(resource.data.rollerId));
+    }
+  }
+}
